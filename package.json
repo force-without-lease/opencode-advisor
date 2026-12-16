@@ -1,0 +1,20 @@
+{
+  "name": "opencode-advisor",
+  "version": "0.1.0",
+  "description": "oh-my-pi's advisor for OpenCode V2: reviewer models that watch the main agent and send nit/concern/blocker notes.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.ts",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "^2.5.1",
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2"
+  }
+}

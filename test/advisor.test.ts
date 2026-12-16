@@ -1,0 +1,280 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import plugin, { parseModel, resolveChannel } from '../index.ts';
+import { EmissionGuard } from '../src/guard.ts';
+import { discoverWatchdog } from '../src/watchdog.ts';
+
+type AnyRecord = Record<string, any>;
+
+test('the guard drops noise, equal-severity repeats, and over-budget notes, and admits escalations', () => {
+  const guard = new EmissionGuard(1);
+  assert.equal(guard.admit('Stop.', { rank: 3, pending: false }).reason, 'noise');
+  assert.equal(guard.admit('Check the null path', { rank: 1, pending: true }).accepted, true);
+  assert.equal(guard.admit('check the NULL path!', { rank: 1, pending: false }).reason, 'duplicate');
+  assert.deepEqual(guard.admit('Wrong file edited', { rank: 2, pending: true }), {
+    accepted: true,
+    displacedKey: 'check the null path',
+  });
+  assert.equal(guard.admit('Another nit', { rank: 1, pending: true }).reason, 'rate-limit');
+  assert.equal(guard.admit('Wrong file edited', { rank: 3, pending: false }).accepted, true);
+});
+
+test('delivery channels follow omp: idle notes below continueSeverity stay cards, cooldown spares blockers', () => {
+  const base = { continueSeverity: 'concern' as const, stopped: false, immuneActive: false };
+  assert.equal(resolveChannel({ ...base, severity: undefined, running: false }), 'preserve');
+  assert.equal(resolveChannel({ ...base, severity: 'concern', running: false }), 'steer');
+  assert.equal(resolveChannel({ ...base, severity: undefined, running: true }), 'aside');
+  assert.equal(resolveChannel({ ...base, severity: 'concern', running: true, immuneActive: true }), 'aside');
+  assert.equal(resolveChannel({ ...base, severity: 'blocker', running: false, immuneActive: true }), 'steer');
+  assert.equal(resolveChannel({ ...base, severity: 'blocker', running: false, stopped: true }), 'preserve');
+  assert.equal(resolveChannel({ ...base, severity: 'blocker', running: true, stopped: true }), 'steer');
+});
+
+test('parseModel reads provider/model#variant and defaults the variant to medium', () => {
+  assert.deepEqual(parseModel('anthropic/claude-opus-5-5'), { providerID: 'anthropic', id: 'claude-opus-5-5', variant: 'medium' });
+  assert.deepEqual(parseModel('openrouter/x/y#high'), { providerID: 'openrouter', id: 'x/y', variant: 'high' });
+  assert.equal(parseModel('nope'), undefined);
+});
+
+test('watchdog discovery reads user and project files, imports, and roster entries', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-wd-'));
+  const config = path.join(root, 'config');
+  const project = path.join(root, 'project');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(project, '.opencode'), { recursive: true });
+  fs.mkdirSync(config);
+  fs.writeFileSync(path.join(config, 'WATCHDOG.md'), 'user rules');
+  fs.writeFileSync(path.join(project, 'risks.md'), 'queue bypass');
+  fs.writeFileSync(path.join(project, 'WATCHDOG.md'), 'see @./risks.md and `@./risks.md`');
+  fs.writeFileSync(
+    path.join(project, '.opencode', 'WATCHDOG.yml'),
+    'instructions: shared\nmaxNotesPerUpdate: 2\nadvisors:\n  - name: Security Review\n    model: openai/gpt-6#high\n    reviewMode: agent-end\n  - name: Broken\n    reviewMode: sometimes\n  - {}\n'
+  );
+  const wd = discoverWatchdog(project, config);
+  assert.deepEqual(wd.attention, ['user rules', 'see queue bypass and `@./risks.md`']);
+  assert.equal(wd.instructions, 'shared');
+  assert.equal(wd.maxNotesPerUpdate, 2);
+  assert.equal(wd.advisors.length, 1);
+  assert.equal(wd.advisors[0]!.slug, 'security-review');
+  assert.equal(wd.advisors[0]!.reviewMode, 'agent-end');
+  assert.equal(wd.warnings.length, 2);
+});
+
+function fakeContext() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-ctx-'));
+  const queue: AnyRecord[] = [];
+  let wake: (() => void) | undefined;
+  const transcripts = new Map<string, AnyRecord[]>();
+  const sessionHooks = new Map<string, (event: AnyRecord) => unknown>();
+  const tools: AnyRecord[] = [];
+  const agents = new Map<string, AnyRecord>();
+  const created: AnyRecord[] = [];
+  const prompts: AnyRecord[] = [];
+  const synthetic: AnyRecord[] = [];
+  const waiters: Array<() => void> = [];
+  let onPrompt: (input: AnyRecord) => Promise<void> = async () => {};
+  const settle = () => new Promise<void>((resolve) => waiters.push(resolve));
+  const notify = () => waiters.splice(0).forEach((resolve) => resolve());
+
+  const ctx = {
+    location: { directory, project: { id: 'p', directory, canonical: directory } },
+    options: { model: 'anthropic/claude-opus-5-5#medium' },
+    event: {
+      subscribe: ({ signal }: { signal: AbortSignal }) => ({
+        async *[Symbol.asyncIterator]() {
+          while (!signal.aborted) {
+            const next = queue.shift();
+            if (next) {
+              yield next;
+              continue;
+            }
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+          }
+        },
+      }),
+    },
+    agent: {
+      transform: async (cb: (editor: AnyRecord) => void) => {
+        cb({
+          update: (id: string, fn: (agent: AnyRecord) => void) => {
+            const agent = agents.get(id) ?? { id };
+            fn(agent);
+            agents.set(id, agent);
+          },
+        });
+        return { dispose: async () => {} };
+      },
+      reload: async () => {},
+    },
+    session: {
+      hook: async (name: string, cb: (event: AnyRecord) => unknown) => {
+        sessionHooks.set(name, cb);
+        return { dispose: async () => {} };
+      },
+      create: async (input: AnyRecord) => {
+        const id = `adv-${created.length + 1}`;
+        created.push({ id, ...input });
+        transcripts.set(id, []);
+        return { id };
+      },
+      update: async () => {},
+      context: async ({ sessionID }: { sessionID: string }) => transcripts.get(sessionID) ?? [],
+      prompt: async (input: AnyRecord) => {
+        prompts.push(input);
+        await onPrompt(input);
+        notify();
+        return {};
+      },
+      wait: async () => {},
+      synthetic: async (input: AnyRecord) => {
+        synthetic.push(input);
+        notify();
+        return {};
+      },
+      get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, tokens: {}, cost: 0 }),
+      switchModel: async () => {},
+    },
+    tool: {
+      transform: async (cb: (editor: AnyRecord) => void) => {
+        cb({ add: (tool: AnyRecord) => tools.push(tool) });
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      transform: async () => ({ dispose: async () => {} }),
+    },
+  };
+  return {
+    ctx,
+    transcripts,
+    sessionHooks,
+    tools,
+    agents,
+    created,
+    prompts,
+    synthetic,
+    settle,
+    setOnPrompt: (fn: (input: AnyRecord) => Promise<void>) => (onPrompt = fn),
+    emit: (type: string, data: AnyRecord, location?: AnyRecord) => {
+      queue.push({ type, data, location: location ?? { directory } });
+      wake?.();
+    },
+  };
+}
+
+test('a final turn is reviewed in the advisor session and a concern wakes the idle agent once', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const agent = fake.agents.get('advisor-default')!;
+    assert.equal(agent.hidden, true);
+    assert.ok(agent.system.includes('peer-shadow main agent'));
+    assert.ok(agent.permissions.some((rule: AnyRecord) => rule.action === 'grep' && rule.effect === 'allow'));
+
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    fake.setOnPrompt(async (input) => {
+      await advise.execute({ note: 'The retry loop never resets its counter.', severity: 'concern' }, { sessionID: input.sessionID });
+    });
+    fake.transcripts.set('main', [
+      { id: 'm1', type: 'user', text: 'Add retries' },
+      {
+        id: 'm2',
+        type: 'assistant',
+        agent: 'build',
+        content: [
+          { type: 'reasoning', text: 'loop with counter' },
+          { type: 'tool', name: 'edit', state: { status: 'completed', input: { path: 'a.ts' }, content: [{ type: 'text', text: 'ok' }] } },
+          { type: 'text', text: 'Done.' },
+        ],
+      },
+    ]);
+    const delivered = fake.settle().then(() => fake.settle());
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await delivered;
+
+    assert.equal(fake.created[0]!.agent, 'advisor-default');
+    assert.deepEqual(fake.created[0]!.model, { providerID: 'anthropic', id: 'claude-opus-5-5', variant: 'medium' });
+    const review = fake.prompts[0]!.text as string;
+    assert.ok(review.startsWith('# Session update [turn complete]'));
+    assert.ok(review.includes('_thinking:_ loop with counter'));
+    assert.ok(review.includes('Ask input:'));
+    const note = fake.synthetic[0]!;
+    assert.equal(note.sessionID, 'main');
+    assert.equal(note.resume, true);
+    assert.ok(note.text.includes('severity="concern"'));
+
+    const event = { sessionID: 'main', tools: { read: {}, advise: {} } };
+    await fake.sessionHooks.get('context')!(event);
+    assert.deepEqual(Object.keys(event.tools), ['read']);
+    const advisorEvent = { sessionID: 'adv-1', tools: { read: {}, shell: {}, advise: {} } };
+    await fake.sessionHooks.get('context')!(advisorEvent);
+    assert.deepEqual(Object.keys(advisorEvent.tools), ['read', 'advise']);
+  } finally {
+    cleanup();
+  }
+});
+
+test('a nit raised mid-turn waits for the final boundary and then lands without waking the agent', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    fake.setOnPrompt(async (input) => {
+      if (fake.prompts.length === 1) {
+        const result = await advise.execute({ note: 'Prefer the existing helper.' }, { sessionID: input.sessionID });
+        assert.equal(result.content, 'Queued for the end of the turn. Do not re-raise.');
+      }
+    });
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'go' }]);
+    const reviewed = fake.settle();
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.step.ended', { sessionID: 'main', finish: 'tool-calls' });
+    await reviewed;
+    assert.ok((fake.prompts[0]!.text as string).includes('[in progress — more steps follow]'));
+    assert.equal(fake.synthetic.length, 0);
+
+    fake.transcripts.get('main')!.push({ id: 'm2', type: 'assistant', content: [{ type: 'text', text: 'finished' }] });
+    const flushed = fake.settle();
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await flushed;
+    assert.equal(fake.synthetic[0]!.resume, false);
+    assert.equal(
+      fake.synthetic[0]!.text,
+      '<advisory guidance="weigh, don\'t blindly obey">\nPrefer the existing helper.\n</advisory>'
+    );
+  } finally {
+    cleanup();
+  }
+});
+
+test('sessions from another location are not watched', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.set('elsewhere', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.succeeded', { sessionID: 'elsewhere' }, { directory: os.homedir() });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('advise refuses calls from sessions that are not advisor reviews', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    await assert.rejects(advise.execute({ note: 'x' }, { sessionID: 'main' }), /only available/);
+  } finally {
+    cleanup();
+  }
+});
