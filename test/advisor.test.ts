@@ -66,8 +66,7 @@ test('watchdog discovery reads user and project files, imports, and roster entri
 
 function fakeContext(existing: AnyRecord[] = []) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-ctx-'));
-  const queue: AnyRecord[] = [];
-  let wake: (() => void) | undefined;
+  const subscribers: Array<{ queue: AnyRecord[]; wake?: () => void; signal: AbortSignal }> = [];
   const transcripts = new Map<string, AnyRecord[]>();
   const sessionDirs = new Map<string, string>();
   const sessionHooks = new Map<string, (event: AnyRecord) => unknown>();
@@ -87,14 +86,16 @@ function fakeContext(existing: AnyRecord[] = []) {
     event: {
       subscribe: ({ signal }: { signal: AbortSignal }) => ({
         async *[Symbol.asyncIterator]() {
+          const subscriber = { queue: [] as AnyRecord[], wake: undefined as (() => void) | undefined, signal };
+          subscribers.push(subscriber);
           while (!signal.aborted) {
-            const next = queue.shift();
+            const next = subscriber.queue.shift();
             if (next) {
               yield next;
               continue;
             }
             await new Promise<void>((resolve) => {
-              wake = resolve;
+              subscriber.wake = resolve;
               signal.addEventListener('abort', () => resolve(), { once: true });
             });
           }
@@ -171,8 +172,12 @@ function fakeContext(existing: AnyRecord[] = []) {
     settle,
     setOnPrompt: (fn: (input: AnyRecord) => Promise<void>) => (onPrompt = fn),
     emit: (type: string, data: AnyRecord, location?: AnyRecord | null) => {
-      queue.push({ type, data, location: location === null ? undefined : (location ?? { directory }) });
-      wake?.();
+      const event = { type, data, location: location === null ? undefined : (location ?? { directory }) };
+      for (const own of subscribers) {
+        if (own.signal.aborted) continue;
+        own.queue.push(event);
+        own.wake?.();
+      }
     },
   };
 }
@@ -302,6 +307,55 @@ test('advisor sessions left by another instance are not watched as primaries', a
     fake.emit('session.execution.succeeded', { sessionID: 'old-advisor' });
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(fake.created.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('a second setup for the same directory takes over instead of reviewing twice', async () => {
+  const fake = fakeContext();
+  const cleanupFirst = await plugin.setup(fake.ctx as never);
+  const cleanupSecond = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 1);
+  } finally {
+    cleanupSecond();
+    cleanupFirst();
+  }
+});
+
+test('disposing the newest copy hands reviews back to the remaining copy', async () => {
+  const fake = fakeContext();
+  const cleanupFirst = await plugin.setup(fake.ctx as never);
+  const cleanupSecond = await plugin.setup(fake.ctx as never);
+  try {
+    cleanupSecond();
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 1);
+  } finally {
+    cleanupFirst();
+  }
+});
+
+test('an anchor left by an older plugin version is retired, not reused', async () => {
+  const fake = fakeContext();
+  const directory = fake.ctx.location.directory;
+  const key = process.platform === 'win32' ? path.resolve(directory).toLowerCase() : path.resolve(directory);
+  const store = (globalThis as AnyRecord)[Symbol.for('opencode-advisor.anchors')] as Map<string, AnyRecord>;
+  let aborted = false;
+  store.set(key, { generation: 7, controller: { abort: () => (aborted = true) } });
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    assert.equal(aborted, true);
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 1);
   } finally {
     cleanup();
   }

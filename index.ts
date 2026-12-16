@@ -90,6 +90,55 @@ interface Primary {
   queue: Promise<void>;
 }
 
+/**
+ * State shared by every copy of this plugin in one process for one directory. The server can load
+ * the plugin several times for the same directory (reloads, workspaces), and copies that keep
+ * private maps review every update once each. Only the newest live copy acts, and when it is
+ * disposed the newest remaining copy takes over again.
+ */
+interface Anchor {
+  counter: number;
+  activeGeneration: number;
+  instances: Set<number>;
+  primaries: Map<string, Primary>;
+  advisorSessions: Map<string, { primary: Primary; runtime: Runtime }>;
+  advisorOwned: Set<string>;
+  subagentSessions: Set<string>;
+  ownSessions: Set<string>;
+  foreignSessions: Set<string>;
+}
+
+/** An anchor from before copies shared one generation: it has a `generation` and `controller` but no `instances`. */
+type MaybeLegacyAnchor = Partial<Anchor> & { generation?: number; controller?: AbortController };
+
+const ANCHORS_KEY = Symbol.for('opencode-advisor.anchors');
+const globalStore = globalThis as unknown as Record<symbol, Map<string, Anchor>>;
+const anchors: Map<string, Anchor> = (globalStore[ANCHORS_KEY] ??= new Map());
+
+function anchorFor(directoryKey: string): Anchor {
+  const stored = anchors.get(directoryKey) as MaybeLegacyAnchor | undefined;
+  if (stored !== undefined) {
+    if (stored.instances !== undefined) return stored as Anchor;
+    // A copy from an older plugin version shares this key. Stop it and move past its generation
+    // so its hooks go inert, then start clean instead of reusing fields of the wrong shape.
+    stored.controller?.abort();
+    stored.generation = Number.MAX_SAFE_INTEGER;
+  }
+  const created: Anchor = {
+    counter: 0,
+    activeGeneration: 0,
+    instances: new Set(),
+    primaries: new Map(),
+    advisorSessions: new Map(),
+    advisorOwned: new Set(),
+    subagentSessions: new Set(),
+    ownSessions: new Set(),
+    foreignSessions: new Set(),
+  };
+  anchors.set(directoryKey, created);
+  return created;
+}
+
 const ACK_SENT = 'Delivered.';
 const ACK_DEFERRED = 'Queued for the end of the turn. Do not re-raise.';
 const ACK_SUPPRESSED: Record<string, string> = {
@@ -147,10 +196,9 @@ export function resolveChannel(opts: {
   return 'steer';
 }
 
-const samePath = (a: string, b: string): boolean => {
-  const norm = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
-  return norm(a) === norm(b);
-};
+const normalizePath = (p: string): string => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+
+const samePath = (a: string, b: string): boolean => normalizePath(a) === normalizePath(b);
 
 /** Advisor sessions are top-level like primaries, so they are told apart by their agent or title. */
 export const isAdvisorSession = (info: { title?: string | undefined; agent?: string | undefined }): boolean =>
@@ -220,11 +268,15 @@ export default Plugin.define({
       }
     });
 
-    const primaries = new Map<string, Primary>();
-    const advisorSessions = new Map<string, { primary: Primary; runtime: Runtime }>();
-    // Every advisor session this instance has seen, including ones left by a previous instance.
-    const advisorOwned = new Set<string>();
-    const subagentSessions = new Set<string>();
+    // The server can load this plugin more than once per directory; the copies share one anchor so
+    // they see the same primaries, and only the newest live copy acts on events.
+    const directoryKey = normalizePath(ctx.location.directory);
+    const shared = anchorFor(directoryKey);
+    const generation = ++shared.counter;
+    shared.instances.add(generation);
+    shared.activeGeneration = generation;
+    const active = () => shared.activeGeneration === generation;
+    const { primaries, advisorSessions, advisorOwned, subagentSessions, ownSessions, foreignSessions } = shared;
 
     const newRuntime = (entry: AdvisorEntry): Runtime => {
       const own = entry.model !== undefined ? parseModel(entry.model) : undefined;
@@ -273,9 +325,8 @@ export default Plugin.define({
     const watched = (sessionID: string) => !advisorOwned.has(sessionID) && !subagentSessions.has(sessionID);
 
     // Execution events can arrive without a location, so a session this instance has not seen is
-    // placed by its record once. Another project's session must never be watched here.
-    const ownSessions = new Set<string>();
-    const foreignSessions = new Set<string>();
+    // placed by its record once. Another project's session must never be watched here; a failed
+    // lookup keeps the session eligible rather than dropping our own reviews.
     const ownsSession = async (sessionID: string): Promise<boolean> => {
       if (ownSessions.has(sessionID)) return true;
       if (foreignSessions.has(sessionID)) return false;
@@ -493,6 +544,7 @@ export default Plugin.define({
     ] as const;
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: [...types], signal: controller.signal })) {
+        if (!active()) continue;
         // The stream carries every location the server runs; this plugin instance owns only its own.
         const location = (event as AnyRecord).location as { directory?: string } | undefined;
         if (location?.directory !== undefined && samePath(location.directory, ctx.location.directory) === false) continue;
@@ -547,10 +599,12 @@ export default Plugin.define({
     // ── Hooks ───────────────────────────────────────────────────────
 
     await ctx.session.hook('prompt', (event) => {
+      if (!active()) return;
       if (watched(event.sessionID)) primaryFor(event.sessionID).stopped = false;
     });
 
     await ctx.session.hook('context', (event) => {
+      if (!active()) return;
       const advisor = advisorSessions.get(event.sessionID);
       const isAdvise = (name: string) => name === 'advise' || name.endsWith('_advise');
       if (advisor === undefined) {
@@ -719,6 +773,14 @@ export default Plugin.define({
       });
     });
 
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      shared.instances.delete(generation);
+      if (shared.activeGeneration === generation) {
+        const remaining = [...shared.instances];
+        shared.activeGeneration = remaining.length > 0 ? Math.max(...remaining) : 0;
+      }
+      if (shared.instances.size === 0) anchors.delete(directoryKey);
+    };
   },
 });
