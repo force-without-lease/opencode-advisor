@@ -152,6 +152,10 @@ const samePath = (a: string, b: string): boolean => {
   return norm(a) === norm(b);
 };
 
+/** Advisor sessions are top-level like primaries, so they are told apart by their agent or title. */
+export const isAdvisorSession = (info: { title?: string | undefined; agent?: string | undefined }): boolean =>
+  (info.agent ?? '').startsWith('advisor-') || (info.title ?? '').startsWith('advisor: ');
+
 function configDir(): string {
   if (process.env.OPENCODE_CONFIG_DIR) return process.env.OPENCODE_CONFIG_DIR;
   return path.join(process.env.XDG_CONFIG_HOME ?? path.join(os.homedir(), '.config'), 'opencode');
@@ -218,6 +222,8 @@ export default Plugin.define({
 
     const primaries = new Map<string, Primary>();
     const advisorSessions = new Map<string, { primary: Primary; runtime: Runtime }>();
+    // Every advisor session this instance has seen, including ones left by a previous instance.
+    const advisorOwned = new Set<string>();
     const subagentSessions = new Set<string>();
 
     const newRuntime = (entry: AdvisorEntry): Runtime => {
@@ -264,7 +270,34 @@ export default Plugin.define({
       return primary;
     };
 
-    const watched = (sessionID: string) => !advisorSessions.has(sessionID) && !subagentSessions.has(sessionID);
+    const watched = (sessionID: string) => !advisorOwned.has(sessionID) && !subagentSessions.has(sessionID);
+
+    // Execution events can arrive without a location, so a session this instance has not seen is
+    // placed by its record once. Another project's session must never be watched here.
+    const ownSessions = new Set<string>();
+    const foreignSessions = new Set<string>();
+    const ownsSession = async (sessionID: string): Promise<boolean> => {
+      if (ownSessions.has(sessionID)) return true;
+      if (foreignSessions.has(sessionID)) return false;
+      const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as AnyRecord | undefined;
+      const directory = info?.location?.directory;
+      if (typeof directory === 'string' && !samePath(directory, ctx.location.directory)) {
+        foreignSessions.add(sessionID);
+        return false;
+      }
+      ownSessions.add(sessionID);
+      return true;
+    };
+
+    // Advisor sessions outlive instances: without this, a restart or a second server in the same
+    // directory watches them as primaries and grows an advisor-of-advisor chain.
+    const list = (ctx.session as AnyRecord).list as ((input: AnyRecord) => Promise<AnyRecord>) | undefined;
+    if (list !== undefined) {
+      for (const archived of [false, true]) {
+        const page = await list({ directory: ctx.location.directory, archived, limit: 200 }).catch(() => undefined);
+        for (const info of page?.data ?? []) if (isAdvisorSession(info)) advisorOwned.add(info.id);
+      }
+    }
 
     const resetRuntime = (runtime: Runtime) => {
       if (runtime.sessionID !== undefined) advisorSessions.delete(runtime.sessionID);
@@ -355,6 +388,7 @@ export default Plugin.define({
         location: { directory: ctx.location.directory },
       });
       runtime.sessionID = created.id;
+      advisorOwned.add(created.id);
       advisorSessions.set(created.id, { primary, runtime });
       await ctx.session.update({ sessionID: created.id, archived: true }).catch(() => {});
       return created.id;
@@ -466,14 +500,19 @@ export default Plugin.define({
         const sessionID = data.sessionID as string;
         if (event.type === 'session.created') {
           if (typeof data.parentID === 'string' && data.parentID !== '') subagentSessions.add(sessionID);
+          else if (isAdvisorSession(data)) advisorOwned.add(sessionID);
           continue;
         }
         if (event.type === 'session.deleted') {
           primaries.delete(sessionID);
           advisorSessions.delete(sessionID);
+          advisorOwned.delete(sessionID);
           subagentSessions.delete(sessionID);
+          ownSessions.delete(sessionID);
+          foreignSessions.delete(sessionID);
           continue;
         }
+        if (!(await ownsSession(sessionID))) continue;
         if (!watched(sessionID)) continue;
         const primary = primaryFor(sessionID);
         if (event.type === 'session.execution.started') {

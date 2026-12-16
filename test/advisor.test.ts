@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import plugin, { parseModel, resolveChannel } from '../index.ts';
+import plugin, { isAdvisorSession, parseModel, resolveChannel } from '../index.ts';
 import { EmissionGuard } from '../src/guard.ts';
 import { discoverWatchdog } from '../src/watchdog.ts';
 
@@ -64,11 +64,12 @@ test('watchdog discovery reads user and project files, imports, and roster entri
   assert.equal(wd.warnings.length, 2);
 });
 
-function fakeContext() {
+function fakeContext(existing: AnyRecord[] = []) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-ctx-'));
   const queue: AnyRecord[] = [];
   let wake: (() => void) | undefined;
   const transcripts = new Map<string, AnyRecord[]>();
+  const sessionDirs = new Map<string, string>();
   const sessionHooks = new Map<string, (event: AnyRecord) => unknown>();
   const tools: AnyRecord[] = [];
   const agents = new Map<string, AnyRecord>();
@@ -138,8 +139,14 @@ function fakeContext() {
         notify();
         return {};
       },
-      get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, tokens: {}, cost: 0 }),
+      get: async ({ sessionID }: { sessionID: string }) => ({
+        id: sessionID,
+        tokens: {},
+        cost: 0,
+        location: { directory: sessionDirs.get(sessionID) ?? directory },
+      }),
       switchModel: async () => {},
+      list: async () => ({ data: existing, cursor: {} }),
     },
     tool: {
       transform: async (cb: (editor: AnyRecord) => void) => {
@@ -154,6 +161,7 @@ function fakeContext() {
   return {
     ctx,
     transcripts,
+    sessionDirs,
     sessionHooks,
     tools,
     agents,
@@ -162,8 +170,8 @@ function fakeContext() {
     synthetic,
     settle,
     setOnPrompt: (fn: (input: AnyRecord) => Promise<void>) => (onPrompt = fn),
-    emit: (type: string, data: AnyRecord, location?: AnyRecord) => {
-      queue.push({ type, data, location: location ?? { directory } });
+    emit: (type: string, data: AnyRecord, location?: AnyRecord | null) => {
+      queue.push({ type, data, location: location === null ? undefined : (location ?? { directory }) });
       wake?.();
     },
   };
@@ -266,6 +274,44 @@ test('sessions from another location are not watched', async () => {
   } finally {
     cleanup();
   }
+});
+
+test('a session from another location is not watched when its events carry no location', async () => {
+  const fake = fakeContext();
+  fake.sessionDirs.set('elsewhere', os.homedir());
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.set('elsewhere', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.started', { sessionID: 'elsewhere' }, null);
+    fake.emit('session.step.ended', { sessionID: 'elsewhere', finish: 'stop' }, null);
+    fake.emit('session.execution.succeeded', { sessionID: 'elsewhere' }, null);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('advisor sessions left by another instance are not watched as primaries', async () => {
+  const fake = fakeContext([{ id: 'old-advisor', title: 'advisor: Advisor (ses_main)', agent: 'advisor-default' }]);
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.set('old-advisor', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.started', { sessionID: 'old-advisor' });
+    fake.emit('session.step.ended', { sessionID: 'old-advisor', finish: 'stop' });
+    fake.emit('session.execution.succeeded', { sessionID: 'old-advisor' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('isAdvisorSession recognizes advisor agent ids and titles, and nothing else', () => {
+  assert.equal(isAdvisorSession({ agent: 'advisor-default' }), true);
+  assert.equal(isAdvisorSession({ title: 'advisor: Advisor (ses_x)' }), true);
+  assert.equal(isAdvisorSession({ agent: 'build', title: 'OpenCode advisor plugin search' }), false);
+  assert.equal(isAdvisorSession({}), false);
 });
 
 test('advise refuses calls from sessions that are not advisor reviews', async () => {
