@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import plugin, { isAdvisorSession, parseModel, resolveChannel } from '../index.ts';
+import { evictStaleResults } from '../src/eviction.ts';
 import { EmissionGuard } from '../src/guard.ts';
 import { discoverWatchdog } from '../src/watchdog.ts';
 
@@ -62,6 +63,43 @@ test('watchdog discovery reads user and project files, imports, and roster entri
   assert.equal(wd.advisors[0]!.slug, 'security-review');
   assert.equal(wd.advisors[0]!.reviewMode, 'agent-end');
   assert.equal(wd.warnings.length, 2);
+});
+
+const toolTurn = (id: string, name: string, text: string): AnyRecord[] => [
+  { role: 'assistant', content: [{ type: 'tool-call', id, name, input: {} }] },
+  { role: 'tool', content: [{ type: 'tool-result', id, name, result: { type: 'text', value: text } }] },
+];
+
+test('stale read/grep/glob results from earlier reviews are elided and the elision is replayed', () => {
+  const big = 'x'.repeat(40_000);
+  const messages: AnyRecord[] = [
+    { role: 'user', content: [{ type: 'text', text: 'review 1' }] },
+    ...toolTurn('s1', 'shell', big),
+    ...toolTurn('r1', 'read', big),
+    ...toolTurn('g1', 'grep', big),
+    { role: 'user', content: [{ type: 'text', text: 'review 2' }] },
+  ];
+  const evicted = new Map<string, number>();
+  evictStaleResults(messages, evicted, true);
+  assert.deepEqual([...evicted.keys()], ['r1', 'g1']);
+  assert.equal(messages[2]!.content[0].result.value, big);
+  assert.match(messages[4]!.content[0].result.value, /^\[Stale result elided - \d+ tokens\]$/);
+
+  const replay: AnyRecord[] = [...messages.slice(0, 3), ...toolTurn('r1', 'read', big), ...messages.slice(5)];
+  evictStaleResults(replay, evicted, false);
+  assert.equal(replay[4]!.content[0].result.value, messages[4]!.content[0].result.value);
+});
+
+test('a stale result is kept when eliding it saves less than the cache re-reads after it', () => {
+  const messages: AnyRecord[] = [
+    { role: 'user', content: [{ type: 'text', text: 'review 1' }] },
+    ...toolTurn('r1', 'read', 'x'.repeat(2_000)),
+    ...toolTurn('s1', 'shell', 'x'.repeat(40_000)),
+    { role: 'user', content: [{ type: 'text', text: 'review 2' }] },
+  ];
+  const evicted = new Map<string, number>();
+  evictStaleResults(messages, evicted, true);
+  assert.equal(evicted.size, 0);
 });
 
 function fakeContext(existing: AnyRecord[] = []) {
@@ -251,7 +289,7 @@ test('a final turn is reviewed in the advisor session and a concern wakes the id
     const event = { sessionID: 'main', tools: { read: {}, advise: {} } };
     await fake.sessionHooks.get('context')!(event);
     assert.deepEqual(Object.keys(event.tools), ['read']);
-    const advisorEvent = { sessionID: 'adv-1', tools: { read: {}, shell: {}, advise: {} } };
+    const advisorEvent = { sessionID: 'adv-1', tools: { read: {}, shell: {}, advise: {} }, messages: [] };
     await fake.sessionHooks.get('context')!(advisorEvent);
     assert.deepEqual(Object.keys(advisorEvent.tools), ['read', 'advise']);
 

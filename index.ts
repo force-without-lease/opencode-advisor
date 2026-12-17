@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Plugin } from '@opencode/plugin';
 import { AdvisorRpc } from './rpc.ts';
+import { evictStaleResults } from './src/eviction.ts';
 import { EmissionGuard, normalizeAdvisorNote } from './src/guard.ts';
 import { adviseToolDescription, harnessContext, systemPrompt } from './src/prompts.ts';
 import { ADVISOR_METADATA_KEY, renderDelta, renderMessage } from './src/render.ts';
@@ -74,6 +75,10 @@ interface Runtime {
   halted: boolean;
   lastError?: string;
   delivered: number;
+  /** Evicted advisor tool results (part id → original tokens), replayed on every request. */
+  evicted: Map<string, number>;
+  /** User messages in the advisor session when eviction was last decided; once per review, as in omp. */
+  evictionReview: number;
 }
 
 interface Primary {
@@ -298,6 +303,8 @@ export default Plugin.define({
         droppedCycles: 0,
         halted: false,
         delivered: 0,
+        evicted: new Map(),
+        evictionReview: 0,
       };
     };
 
@@ -366,6 +373,8 @@ export default Plugin.define({
       runtime.guard.reset();
       runtime.inProgressUpdate = false;
       runtime.deferred = [];
+      runtime.evicted.clear();
+      runtime.evictionReview = 0;
     };
 
     // ── Delivery ────────────────────────────────────────────────────
@@ -667,6 +676,11 @@ export default Plugin.define({
       }
       const allowed = new Set(grantedTools(advisor.runtime.entry));
       for (const name of Object.keys(event.tools)) if (!allowed.has(name) && !isAdvise(name)) delete event.tools[name];
+      const messages = event.messages as AnyRecord[];
+      const reviews = messages.filter((message) => message.role === 'user').length;
+      const decide = reviews !== advisor.runtime.evictionReview;
+      advisor.runtime.evictionReview = reviews;
+      evictStaleResults(messages, advisor.runtime.evicted, decide);
     });
 
     // Advisor sessions run unattended: only granted actions pass, and a user `ask` becomes a deny.

@@ -14,8 +14,9 @@ note text
 </advisory>
 ```
 
-The advisor system prompt, the `advise` tool text, the emission guard and the
-delivery rules are ported from omp.
+The advisor system prompt, the `advise` tool text, the emission guard, the
+delivery rules and stale-result eviction (`advisor.evictStaleResults`, always
+on) are ported from omp.
 
 ## Install
 
