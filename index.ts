@@ -65,7 +65,6 @@ interface Runtime {
   backlogInProgress: boolean;
   backlogTurn: number;
   eligibleCount: number;
-  reviewing: Promise<void>;
   /** Whether the update under review covers an in-progress primary turn. */
   inProgressUpdate: boolean;
   coveredTurn: number;
@@ -95,7 +94,6 @@ interface Primary {
   /** Preserved notes, sent just before the next user message so they never sit pending in the inbox. */
   held: Note[];
   runtimes: Map<string, Runtime>;
-  queue: Promise<void>;
 }
 
 /**
@@ -296,7 +294,6 @@ export default Plugin.define({
         backlogInProgress: false,
         backlogTurn: 0,
         eligibleCount: 0,
-        reviewing: Promise.resolve(),
         inProgressUpdate: false,
         coveredTurn: 0,
         deferred: [],
@@ -324,7 +321,6 @@ export default Plugin.define({
           skipNextFinal: false,
           held: [],
           runtimes: new Map(),
-          queue: Promise.resolve(),
         };
         buildRuntimes(primary);
         primaries.set(sessionID, primary);
@@ -532,6 +528,8 @@ export default Plugin.define({
           prompt = 'The previous review failed before finishing. Review the update above again.';
         }
       }
+      // A copy that was reloaded away fails on its disposed context; that is not the advisor failing.
+      if (!active()) return;
       runtime.droppedCycles += 1;
       log(`${runtime.entry.name}: review dropped (${runtime.lastError})`);
       if (runtime.droppedCycles >= DROPPED_CYCLES_BEFORE_HALT) {
@@ -541,8 +539,11 @@ export default Plugin.define({
       if (!primary.running) await finalBoundary(primary);
     };
 
+    // Work chains are per copy, not shared: a reloaded-away copy's unfinished call must not hold up the next copy.
+    const reviewChains = new WeakMap<Runtime, Promise<void>>();
     const scheduleReview = (primary: Primary, runtime: Runtime) => {
-      runtime.reviewing = runtime.reviewing.then(() => runReview(primary, runtime)).catch((error) => log(String(error)));
+      const previous = reviewChains.get(runtime) ?? Promise.resolve();
+      reviewChains.set(runtime, previous.then(() => runReview(primary, runtime)).catch((error) => log(String(error))));
     };
 
     /** Appends the transcript since the cursor to each advisor's backlog and starts the reviews that are due. */
@@ -577,8 +578,10 @@ export default Plugin.define({
       }
     };
 
+    const queues = new WeakMap<Primary, Promise<void>>();
     const enqueue = (primary: Primary, work: () => Promise<void>) => {
-      primary.queue = primary.queue.then(work).catch((error) => log(String(error)));
+      const previous = queues.get(primary) ?? Promise.resolve();
+      queues.set(primary, previous.then(work).catch((error) => log(String(error))));
     };
 
     // ── Events ──────────────────────────────────────────────────────

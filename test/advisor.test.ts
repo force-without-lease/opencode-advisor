@@ -445,6 +445,27 @@ test('a reload that disposes the only copy keeps the advisor session and cursor'
   }
 });
 
+test('a review left hanging by a reloaded-away copy does not hold up the next copy', async () => {
+  const fake = fakeContext();
+  fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'hi' }]);
+  fake.setOnPrompt(() => new Promise(() => {}));
+  const cleanupOld = await plugin.setup(fake.ctx as never);
+  fake.emit('session.execution.succeeded', { sessionID: 'main' });
+  await until(() => fake.prompts.length === 1);
+  cleanupOld();
+
+  fake.setOnPrompt(async () => {});
+  const cleanupNew = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.get('main')!.push({ id: 'm2', type: 'user', text: 'next' });
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await until(() => fake.prompts.length === 2);
+    assert.equal(fake.prompts[1]!.sessionID, 'adv-1');
+  } finally {
+    cleanupNew();
+  }
+});
+
 test('an anchor left by an older plugin version is retired, not reused', async () => {
   const fake = fakeContext();
   const directory = fake.ctx.location.directory;
