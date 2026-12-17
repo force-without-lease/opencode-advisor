@@ -465,6 +465,33 @@ test('an interrupted advisor continuation does not skip the next turn review', a
   }
 });
 
+test('a concern wakes the agent in the turn after an interrupt even when the interrupt is processed after the next prompt', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    fake.setOnPrompt(async (input) => {
+      await advise.execute({ note: 'Counter never resets.', severity: 'concern' }, { sessionID: input.sessionID });
+    });
+    fake.transcripts.set('main', [{ id: 'm0', type: 'user', text: 'go' }]);
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await fake.sessionHooks.get('prompt')!({ sessionID: 'main' });
+    fake.emit('session.execution.interrupted', { sessionID: 'main', reason: 'user' });
+
+    fake.transcripts.get('main')!.push({ id: 'm1', type: 'user', text: 'next' });
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.step.ended', { sessionID: 'main', finish: 'tool-calls' });
+    await until(() => fake.prompts.length === 1);
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await until(() => fake.synthetic.length === 1);
+    assert.equal(fake.synthetic[0]!.resume, true);
+    assert.equal(fake.notices.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
 test('a failed run releases notes withheld during it', async () => {
   const fake = fakeContext();
   const cleanup = await plugin.setup(fake.ctx as never);

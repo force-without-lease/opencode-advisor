@@ -611,6 +611,9 @@ export default Plugin.define({
         const primary = primaryFor(sessionID);
         if (event.type === 'session.execution.started') {
           primary.running = true;
+          // Cleared here, not in the prompt hook: a user interrupt is emitted when the next prompt
+          // is admitted, so the prompt hook can run before the interrupt is processed.
+          primary.stopped = false;
           enqueue(primary, () => flushHeld(primary));
           continue;
         }
@@ -651,9 +654,7 @@ export default Plugin.define({
     // Held notes are admitted before the user's prompt, so they land in the transcript just ahead of it.
     await ctx.session.hook('prompt', async (event) => {
       if (!active() || !watched(event.sessionID)) return;
-      const primary = primaryFor(event.sessionID);
-      primary.stopped = false;
-      await flushHeld(primary);
+      await flushHeld(primaryFor(event.sessionID));
     });
 
     await ctx.session.hook('context', (event) => {
