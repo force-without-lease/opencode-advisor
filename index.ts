@@ -391,7 +391,8 @@ export default Plugin.define({
           await ctx.session.synthetic({
             sessionID: primary.id,
             text: advisoryBatch(batch, named(), primary.turn),
-            description: 'advisor',
+            // The TUI renders a synthetic message as its description only, never its text.
+            description: batch.map((note) => `advisor${note.severity ? ` [${note.severity}]` : ''}: ${note.text}`).join('\n'),
             metadata: { [ADVISOR_METADATA_KEY]: true },
             delivery: steer ? 'steer' : 'queue',
             resume: steer,
@@ -683,7 +684,7 @@ export default Plugin.define({
       ctx.session.synthetic({
         sessionID,
         text,
-        description: 'advisor status',
+        description: text,
         metadata: { [ADVISOR_METADATA_KEY]: true },
         delivery: 'queue',
         resume: false,
