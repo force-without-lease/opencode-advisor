@@ -53,7 +53,10 @@ Models are `provider/model#variant`; without a variant the advisor uses `medium`
 - While the agent works, `nit` and `concern` from a review of an in-progress
   step are queued until the turn ends. `blocker` steers right away.
 - After a final answer, a note at or above `continueSeverity` wakes the agent
-  once. Lower notes wait for the next message.
+  once. Lower notes show as a TUI toast and are sent to the agent just before
+  your next message. OpenCode V2 keeps an idle session's pending messages
+  pinned to the bottom of the transcript, so the plugin holds them in memory
+  instead; held notes are lost if the server restarts.
 - For `immuneTurns` steps after a steered concern or blocker, further concerns
   do not wake the agent. Blockers do.
 - After you interrupt the agent, notes wait instead of resuming it.
@@ -74,7 +77,8 @@ OpenCode's (`shell`, `subagent`); `bash` and `task` are mapped.
 
 `/advisor` toggles for the session, `/advisor on|off|status`, and
 `/advisor dump [raw]` writes the advisor transcripts to a temp file. Changes to
-WATCHDOG files apply on `/advisor on`.
+WATCHDOG files apply on `/advisor on`. Replies show as TUI toasts and never
+reach the agent.
 
 ## Not ported
 
@@ -87,5 +91,3 @@ WATCHDOG files apply on `/advisor on`.
 - Reviews already running are not cancelled when an advisor note starts a
   continuation.
 - `/advisor configure`; edit WATCHDOG.yml directly.
-- Status and dump replies appear as messages in the session; OpenCode V2 has
-  no plugin UI for them. They are hidden from the advisor.

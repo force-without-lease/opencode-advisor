@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Plugin } from '@opencode/plugin';
+import { AdvisorRpc } from './rpc.ts';
 import { EmissionGuard, normalizeAdvisorNote } from './src/guard.ts';
 import { adviseToolDescription, harnessContext, systemPrompt } from './src/prompts.ts';
 import { ADVISOR_METADATA_KEY, renderDelta, renderMessage } from './src/render.ts';
@@ -86,6 +87,8 @@ interface Primary {
   /** Turn of the last steered concern/blocker; concerns stay asides for `immuneTurns` after it. */
   immuneStart?: number;
   skipNextFinal: boolean;
+  /** Preserved notes, sent just before the next user message so they never sit pending in the inbox. */
+  held: Note[];
   runtimes: Map<string, Runtime>;
   queue: Promise<void>;
 }
@@ -313,6 +316,7 @@ export default Plugin.define({
           stopped: false,
           turn: 0,
           skipNextFinal: false,
+          held: [],
           runtimes: new Map(),
           queue: Promise.resolve(),
         };
@@ -360,10 +364,46 @@ export default Plugin.define({
 
     // ── Delivery ────────────────────────────────────────────────────
 
+    const rpc = await ctx.rpc.register(AdvisorRpc, {});
+
+    const noteLine = (note: Note) => `advisor${note.severity ? ` [${note.severity}]` : ''}: ${note.text}`;
+
+    const notice = async (sessionID: string, text: string) => {
+      try {
+        await rpc.events.emit('notice', { sessionID, text });
+      } catch (error) {
+        log(`notice failed for ${sessionID}: ${String(error)}`);
+      }
+    };
+
+    const send = async (primary: Primary, batch: Note[], delivery: 'steer' | 'queue', resume: boolean) => {
+      try {
+        await ctx.session.synthetic({
+          sessionID: primary.id,
+          text: advisoryBatch(batch, named(), primary.turn),
+          // The TUI renders a synthetic message as its description only, never its text.
+          description: batch.map(noteLine).join('\n'),
+          metadata: { [ADVISOR_METADATA_KEY]: true },
+          delivery,
+          resume,
+        });
+      } catch (error) {
+        log(`advice delivery failed for ${primary.id}: ${String(error)}`);
+      }
+    };
+
+    /** Sends held notes as a steer, which lands at the next step boundary of the run that is starting. */
+    const flushHeld = async (primary: Primary) => {
+      if (primary.held.length === 0) return;
+      await send(primary, primary.held.splice(0), 'steer', false);
+    };
+
     /**
      * Routes admitted notes. Notes sharing a channel go out as one message, so a batch
-     * starts at most one continuation. Steer wakes the agent; aside and preserve wait
-     * for the agent's next boundary or the user's next message.
+     * starts at most one continuation. Steer wakes the agent; aside waits for the agent's
+     * next boundary. Preserve is held in memory and shown as a toast: a synthetic message
+     * admitted to an idle session stays pending at the bottom of the transcript until the
+     * next run.
      */
     const deliver = async (primary: Primary, notes: Note[]) => {
       if (notes.length === 0) return;
@@ -382,24 +422,17 @@ export default Plugin.define({
         if (runtime) runtime.delivered += 1;
       }
       for (const [channel, batch] of groups) {
+        if (channel === 'preserve') {
+          primary.held.push(...batch);
+          await notice(primary.id, batch.map(noteLine).join('\n'));
+          continue;
+        }
         const steer = channel === 'steer';
         if (steer) {
           if (batch.some((note) => note.severity === 'concern' || note.severity === 'blocker')) primary.immuneStart = primary.turn;
           if (!primary.running) primary.skipNextFinal = true;
         }
-        try {
-          await ctx.session.synthetic({
-            sessionID: primary.id,
-            text: advisoryBatch(batch, named(), primary.turn),
-            // The TUI renders a synthetic message as its description only, never its text.
-            description: batch.map((note) => `advisor${note.severity ? ` [${note.severity}]` : ''}: ${note.text}`).join('\n'),
-            metadata: { [ADVISOR_METADATA_KEY]: true },
-            delivery: steer ? 'steer' : 'queue',
-            resume: steer,
-          });
-        } catch (error) {
-          log(`advice delivery failed for ${primary.id}: ${String(error)}`);
-        }
+        await send(primary, batch, steer ? 'steer' : 'queue', steer);
       }
     };
 
@@ -570,6 +603,7 @@ export default Plugin.define({
         const primary = primaryFor(sessionID);
         if (event.type === 'session.execution.started') {
           primary.running = true;
+          enqueue(primary, () => flushHeld(primary));
           continue;
         }
         if (event.type === 'session.execution.interrupted') {
@@ -599,9 +633,12 @@ export default Plugin.define({
 
     // ── Hooks ───────────────────────────────────────────────────────
 
-    await ctx.session.hook('prompt', (event) => {
-      if (!active()) return;
-      if (watched(event.sessionID)) primaryFor(event.sessionID).stopped = false;
+    // Held notes are admitted before the user's prompt, so they land in the transcript just ahead of it.
+    await ctx.session.hook('prompt', async (event) => {
+      if (!active() || !watched(event.sessionID)) return;
+      const primary = primaryFor(event.sessionID);
+      primary.stopped = false;
+      await flushHeld(primary);
     });
 
     await ctx.session.hook('context', (event) => {
@@ -680,16 +717,6 @@ export default Plugin.define({
 
     // ── /advisor ────────────────────────────────────────────────────
 
-    const report = (sessionID: string, text: string) =>
-      ctx.session.synthetic({
-        sessionID,
-        text,
-        description: text,
-        metadata: { [ADVISOR_METADATA_KEY]: true },
-        delivery: 'queue',
-        resume: false,
-      });
-
     const statusText = async (primary: Primary): Promise<string> => {
       if (!primary.enabled) return 'Advisor is off for this session.';
       const lines = ['Advisor is on for this session.'];
@@ -751,24 +778,24 @@ export default Plugin.define({
             case '':
               if (primary.enabled) disable();
               else await enable();
-              await report(sessionID, primary.enabled ? 'Advisor enabled for this session.' : 'Advisor disabled for this session.');
+              await notice(sessionID, primary.enabled ? 'Advisor enabled for this session.' : 'Advisor disabled for this session.');
               return;
             case 'on':
               await enable();
-              await report(sessionID, await statusText(primary));
+              await notice(sessionID, await statusText(primary));
               return;
             case 'off':
               disable();
-              await report(sessionID, 'Advisor disabled for this session.');
+              await notice(sessionID, 'Advisor disabled for this session.');
               return;
             case 'status':
-              await report(sessionID, await statusText(primary));
+              await notice(sessionID, await statusText(primary));
               return;
             case 'dump':
-              await report(sessionID, await dump(primary, arg === 'raw'));
+              await notice(sessionID, await dump(primary, arg === 'raw'));
               return;
             default:
-              await report(sessionID, 'Usage: /advisor [on|off|status|dump [raw]]. Edit WATCHDOG.yml to configure advisors, then run /advisor on.');
+              await notice(sessionID, 'Usage: /advisor [on|off|status|dump [raw]]. Edit WATCHDOG.yml to configure advisors, then run /advisor on.');
           }
         },
       });

@@ -75,6 +75,7 @@ function fakeContext(existing: AnyRecord[] = []) {
   const created: AnyRecord[] = [];
   const prompts: AnyRecord[] = [];
   const synthetic: AnyRecord[] = [];
+  const notices: AnyRecord[] = [];
   const waiters: Array<() => void> = [];
   let onPrompt: (input: AnyRecord) => Promise<void> = async () => {};
   const settle = () => new Promise<void>((resolve) => waiters.push(resolve));
@@ -158,6 +159,17 @@ function fakeContext(existing: AnyRecord[] = []) {
     command: {
       transform: async () => ({ dispose: async () => {} }),
     },
+    rpc: {
+      register: async () => ({
+        dispose: async () => {},
+        events: {
+          emit: async (name: string, data: AnyRecord) => {
+            notices.push({ name, ...data });
+            notify();
+          },
+        },
+      }),
+    },
   };
   return {
     ctx,
@@ -169,6 +181,7 @@ function fakeContext(existing: AnyRecord[] = []) {
     created,
     prompts,
     synthetic,
+    notices,
     settle,
     setOnPrompt: (fn: (input: AnyRecord) => Promise<void>) => (onPrompt = fn),
     emit: (type: string, data: AnyRecord, location?: AnyRecord | null) => {
@@ -235,7 +248,7 @@ test('a final turn is reviewed in the advisor session and a concern wakes the id
   }
 });
 
-test('a nit raised mid-turn waits for the final boundary and then lands without waking the agent', async () => {
+test('a nit raised mid-turn is held past the final boundary as a toast and sent ahead of the next prompt', async () => {
   const fake = fakeContext();
   const cleanup = await plugin.setup(fake.ctx as never);
   try {
@@ -258,11 +271,19 @@ test('a nit raised mid-turn waits for the final boundary and then lands without 
     const flushed = fake.settle();
     fake.emit('session.execution.succeeded', { sessionID: 'main' });
     await flushed;
+    assert.equal(fake.synthetic.length, 0);
+    assert.deepEqual(fake.notices, [{ name: 'notice', sessionID: 'main', text: 'advisor: Prefer the existing helper.' }]);
+
+    await fake.sessionHooks.get('prompt')!({ sessionID: 'main' });
+    assert.equal(fake.synthetic.length, 1);
+    assert.equal(fake.synthetic[0]!.delivery, 'steer');
     assert.equal(fake.synthetic[0]!.resume, false);
     assert.equal(
       fake.synthetic[0]!.text,
       '<advisory guidance="weigh, don\'t blindly obey">\nPrefer the existing helper.\n</advisory>'
     );
+    await fake.sessionHooks.get('prompt')!({ sessionID: 'main' });
+    assert.equal(fake.synthetic.length, 1);
   } finally {
     cleanup();
   }
