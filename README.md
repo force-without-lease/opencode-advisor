@@ -70,8 +70,14 @@ Same format as omp. Looked up in the OpenCode config directory, then in each
 directory from the git root down to the project, as `WATCHDOG.md` and
 `.opencode/WATCHDOG.md` (omp uses `.omp/`). `WATCHDOG.yml` entries take `name`,
 `enabled`, `model`, `tools`, `instructions`, `reviewMode`, `reviewInterval`,
-`includeReasoning` and `maxNotesPerUpdate`; `@path` imports work. Tool names use
-OpenCode's (`shell`, `subagent`); `bash` and `task` are mapped.
+`includeReasoning` and `maxNotesPerUpdate`; `@path` imports work. Imports in
+project files stay inside the directory holding the file; user-level files can
+import anything. Tool names use OpenCode's (`shell`, `subagent`); `bash` and
+`task` are mapped.
+
+The advisor can use only the tools granted to it, and your permission rules
+still apply to them. A rule that would ask becomes a deny, since nobody answers
+prompts in an advisor session (so `.env` reads are refused by default).
 
 ## Commands
 

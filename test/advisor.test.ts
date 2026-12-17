@@ -70,6 +70,8 @@ function fakeContext(existing: AnyRecord[] = []) {
   const transcripts = new Map<string, AnyRecord[]>();
   const sessionDirs = new Map<string, string>();
   const sessionHooks = new Map<string, (event: AnyRecord) => unknown>();
+  const permissionHooks = new Map<string, (event: AnyRecord) => unknown>();
+  const sessionParents = new Map<string, string>();
   const tools: AnyRecord[] = [];
   const agents = new Map<string, AnyRecord>();
   const created: AnyRecord[] = [];
@@ -145,6 +147,7 @@ function fakeContext(existing: AnyRecord[] = []) {
         id: sessionID,
         tokens: {},
         cost: 0,
+        parentID: sessionParents.get(sessionID),
         location: { directory: sessionDirs.get(sessionID) ?? directory },
       }),
       switchModel: async () => {},
@@ -158,6 +161,12 @@ function fakeContext(existing: AnyRecord[] = []) {
     },
     command: {
       transform: async () => ({ dispose: async () => {} }),
+    },
+    permission: {
+      hook: async (name: string, cb: (event: AnyRecord) => unknown) => {
+        permissionHooks.set(name, cb);
+        return { dispose: async () => {} };
+      },
     },
     rpc: {
       register: async () => ({
@@ -176,6 +185,8 @@ function fakeContext(existing: AnyRecord[] = []) {
     transcripts,
     sessionDirs,
     sessionHooks,
+    permissionHooks,
+    sessionParents,
     tools,
     agents,
     created,
@@ -202,7 +213,7 @@ test('a final turn is reviewed in the advisor session and a concern wakes the id
     const agent = fake.agents.get('advisor-default')!;
     assert.equal(agent.hidden, true);
     assert.ok(agent.system.includes('peer-shadow main agent'));
-    assert.ok(agent.permissions.some((rule: AnyRecord) => rule.action === 'grep' && rule.effect === 'allow'));
+    assert.deepEqual(agent.permissions, []);
 
     const advise = fake.tools.find((tool) => tool.name === 'advise')!;
     fake.setOnPrompt(async (input) => {
@@ -243,6 +254,16 @@ test('a final turn is reviewed in the advisor session and a concern wakes the id
     const advisorEvent = { sessionID: 'adv-1', tools: { read: {}, shell: {}, advise: {} } };
     await fake.sessionHooks.get('context')!(advisorEvent);
     assert.deepEqual(Object.keys(advisorEvent.tools), ['read', 'advise']);
+
+    const evaluate = async (event: AnyRecord) => {
+      await fake.permissionHooks.get('evaluate')!(event);
+      return event.effect;
+    };
+    assert.equal(await evaluate({ sessionID: 'adv-1', agent: 'advisor-default', action: 'read', effect: 'allow' }), 'allow');
+    assert.equal(await evaluate({ sessionID: 'adv-1', agent: 'advisor-default', action: 'read', effect: 'ask' }), 'deny');
+    assert.equal(await evaluate({ sessionID: 'adv-1', agent: 'advisor-default', action: 'shell', effect: 'allow' }), 'deny');
+    assert.equal(await evaluate({ sessionID: 'adv-1', agent: 'advisor-default', action: 'advise', effect: 'allow' }), 'allow');
+    assert.equal(await evaluate({ sessionID: 'main', agent: 'build', action: 'shell', effect: 'ask' }), 'ask');
   } finally {
     cleanup();
   }
@@ -398,4 +419,83 @@ test('advise refuses calls from sessions that are not advisor reviews', async ()
   } finally {
     cleanup();
   }
+});
+
+const until = async (condition: () => boolean) => {
+  for (let i = 0; i < 200 && !condition(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(condition());
+};
+
+test('a subagent whose creation was missed is recognized from its record and not watched', async () => {
+  const fake = fakeContext();
+  fake.sessionParents.set('child', 'main');
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    fake.transcripts.set('child', [{ id: 'm1', type: 'user', text: 'hi' }]);
+    fake.emit('session.execution.started', { sessionID: 'child' });
+    fake.emit('session.execution.succeeded', { sessionID: 'child' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fake.created.length, 0);
+  } finally {
+    cleanup();
+  }
+});
+
+test('an interrupted advisor continuation does not skip the next turn review', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    fake.setOnPrompt(async (input) => {
+      if (fake.prompts.length === 1) await advise.execute({ note: 'Counter never resets.', severity: 'concern' }, { sessionID: input.sessionID });
+    });
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'go' }]);
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await until(() => fake.synthetic.length === 1);
+
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.execution.interrupted', { sessionID: 'main', reason: 'user' });
+    fake.transcripts.get('main')!.push({ id: 'm2', type: 'user', text: 'next' });
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.execution.succeeded', { sessionID: 'main' });
+    await until(() => fake.prompts.length === 2);
+  } finally {
+    cleanup();
+  }
+});
+
+test('a failed run releases notes withheld during it', async () => {
+  const fake = fakeContext();
+  const cleanup = await plugin.setup(fake.ctx as never);
+  try {
+    const advise = fake.tools.find((tool) => tool.name === 'advise')!;
+    fake.setOnPrompt(async (input) => {
+      await advise.execute({ note: 'Prefer the existing helper.' }, { sessionID: input.sessionID });
+    });
+    fake.transcripts.set('main', [{ id: 'm1', type: 'user', text: 'go' }]);
+    fake.emit('session.execution.started', { sessionID: 'main' });
+    fake.emit('session.step.ended', { sessionID: 'main', finish: 'tool-calls' });
+    await until(() => fake.prompts.length === 1);
+    assert.equal(fake.notices.length, 0);
+
+    fake.emit('session.execution.failed', { sessionID: 'main', error: { type: 'provider', message: 'boom' } });
+    await until(() => fake.notices.length === 1);
+    assert.equal(fake.notices[0]!.text, 'advisor: Prefer the existing helper.');
+  } finally {
+    cleanup();
+  }
+});
+
+test('project WATCHDOG imports stay inside the project; user-level imports do not', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-wd-'));
+  const config = path.join(root, 'config');
+  const project = path.join(root, 'project');
+  fs.mkdirSync(path.join(project, '.git'), { recursive: true });
+  fs.mkdirSync(config);
+  fs.writeFileSync(path.join(root, 'secret.txt'), 'TOKEN');
+  fs.writeFileSync(path.join(config, 'WATCHDOG.md'), 'user @../secret.txt');
+  fs.writeFileSync(path.join(project, 'WATCHDOG.md'), 'project @../secret.txt');
+  const wd = discoverWatchdog(project, config);
+  assert.deepEqual(wd.attention, ['user TOKEN', 'project @../secret.txt']);
 });

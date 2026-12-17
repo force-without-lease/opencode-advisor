@@ -263,10 +263,9 @@ export default Plugin.define({
           agent.mode = 'subagent';
           agent.hidden = true;
           agent.system = advisorPrompt(entry);
-          agent.permissions = [
-            { action: '*', resource: '*', effect: 'deny' },
-            ...[...grantedTools(entry), 'advise'].map((tool) => ({ action: tool, resource: '*', effect: 'allow' })),
-          ];
+          // Agent rules are appended after the user's and the last match wins, so any rule here would
+          // override the user's denies. Tool limits are enforced by the permission hook below instead.
+          agent.permissions = [];
         });
       }
     });
@@ -330,12 +329,14 @@ export default Plugin.define({
 
     // Execution events can arrive without a location, so a session this instance has not seen is
     // placed by its record once. Another project's session must never be watched here; a failed
-    // lookup keeps the session eligible rather than dropping our own reviews.
+    // lookup keeps the session eligible rather than dropping our own reviews, and is retried next event.
     const ownsSession = async (sessionID: string): Promise<boolean> => {
       if (ownSessions.has(sessionID)) return true;
       if (foreignSessions.has(sessionID)) return false;
       const info = (await ctx.session.get({ sessionID }).catch(() => undefined)) as AnyRecord | undefined;
-      const directory = info?.location?.directory;
+      if (info === undefined) return true;
+      if (typeof info.parentID === 'string' && info.parentID !== '') subagentSessions.add(sessionID);
+      const directory = info.location?.directory;
       if (typeof directory === 'string' && !samePath(directory, ctx.location.directory)) {
         foreignSessions.add(sessionID);
         return false;
@@ -349,14 +350,19 @@ export default Plugin.define({
     const list = (ctx.session as AnyRecord).list as ((input: AnyRecord) => Promise<AnyRecord>) | undefined;
     if (list !== undefined) {
       for (const archived of [false, true]) {
-        const page = await list({ directory: ctx.location.directory, archived, limit: 200 }).catch(() => undefined);
-        for (const info of page?.data ?? []) if (isAdvisorSession(info)) advisorOwned.add(info.id);
+        let cursor: unknown;
+        do {
+          const page = await list({ directory: ctx.location.directory, archived, limit: 200, cursor }).catch(() => undefined);
+          for (const info of page?.data ?? []) if (isAdvisorSession(info)) advisorOwned.add(info.id);
+          cursor = page?.data?.length ? page.cursor?.next : undefined;
+        } while (cursor !== undefined);
       }
     }
 
     const resetRuntime = (runtime: Runtime) => {
       if (runtime.sessionID !== undefined) advisorSessions.delete(runtime.sessionID);
       runtime.sessionID = undefined;
+      runtime.backlog = [];
       runtime.guard.reset();
       runtime.inProgressUpdate = false;
       runtime.deferred = [];
@@ -376,7 +382,7 @@ export default Plugin.define({
       }
     };
 
-    const send = async (primary: Primary, batch: Note[], delivery: 'steer' | 'queue', resume: boolean) => {
+    const send = async (primary: Primary, batch: Note[], delivery: 'steer' | 'queue', resume: boolean): Promise<boolean> => {
       try {
         await ctx.session.synthetic({
           sessionID: primary.id,
@@ -387,8 +393,10 @@ export default Plugin.define({
           delivery,
           resume,
         });
+        return true;
       } catch (error) {
         log(`advice delivery failed for ${primary.id}: ${String(error)}`);
+        return false;
       }
     };
 
@@ -428,11 +436,9 @@ export default Plugin.define({
           continue;
         }
         const steer = channel === 'steer';
-        if (steer) {
-          if (batch.some((note) => note.severity === 'concern' || note.severity === 'blocker')) primary.immuneStart = primary.turn;
-          if (!primary.running) primary.skipNextFinal = true;
-        }
-        await send(primary, batch, steer ? 'steer' : 'queue', steer);
+        if (steer && batch.some((note) => note.severity === 'concern' || note.severity === 'blocker')) primary.immuneStart = primary.turn;
+        const resumesIdle = steer && !primary.running;
+        if ((await send(primary, batch, steer ? 'steer' : 'queue', steer)) && resumesIdle) primary.skipNextFinal = true;
       }
     };
 
@@ -532,6 +538,7 @@ export default Plugin.define({
 
     /** Appends the transcript since the cursor to each advisor's backlog and starts the reviews that are due. */
     const capture = async (primary: Primary, inProgress: boolean, review: boolean) => {
+      if (!primary.enabled) return;
       const messages = (await ctx.session.context({ sessionID: primary.id })) as AnyRecord[];
       let start = 0;
       if (primary.cursor !== undefined) {
@@ -574,6 +581,7 @@ export default Plugin.define({
       'session.execution.started',
       'session.execution.succeeded',
       'session.execution.interrupted',
+      'session.execution.failed',
       'session.step.ended',
     ] as const;
     void (async () => {
@@ -608,7 +616,14 @@ export default Plugin.define({
         }
         if (event.type === 'session.execution.interrupted') {
           primary.running = false;
+          primary.skipNextFinal = false;
           if (data.reason === 'user') primary.stopped = true;
+          continue;
+        }
+        if (event.type === 'session.execution.failed') {
+          primary.running = false;
+          primary.skipNextFinal = false;
+          enqueue(primary, () => finalBoundary(primary));
           continue;
         }
         if (!primary.enabled) continue;
@@ -651,6 +666,15 @@ export default Plugin.define({
       }
       const allowed = new Set(grantedTools(advisor.runtime.entry));
       for (const name of Object.keys(event.tools)) if (!allowed.has(name) && !isAdvise(name)) delete event.tools[name];
+    });
+
+    // Advisor sessions run unattended: only granted actions pass, and a user `ask` becomes a deny.
+    await ctx.permission.hook('evaluate', (event) => {
+      const isAdvisorAgent = (event.agent ?? '').startsWith('advisor-');
+      if (!isAdvisorAgent && !advisorOwned.has(event.sessionID)) return;
+      const entry = advisorSessions.get(event.sessionID)?.runtime.entry ?? entries().find((e) => agentID(e) === event.agent);
+      const granted = entry !== undefined && (event.action === 'advise' || grantedTools(entry).includes(event.action));
+      if (!granted || event.effect === 'ask') event.effect = 'deny';
     });
 
     await ctx.tool.transform((editor) => {
@@ -748,8 +772,8 @@ export default Plugin.define({
         );
       }
       if (sections.length === 0) return 'No advisor has reviewed this session yet.';
-      const file = path.join(os.tmpdir(), `opencode-advisor-${primary.id}${raw ? '-raw' : ''}.md`);
-      fs.writeFileSync(file, sections.join('\n\n---\n\n'));
+      const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'opencode-advisor-')), `${primary.id}${raw ? '-raw' : ''}.md`);
+      fs.writeFileSync(file, sections.join('\n\n---\n\n'), { mode: 0o600 });
       return `Advisor transcript written to ${file}`;
     };
 

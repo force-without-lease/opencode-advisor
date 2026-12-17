@@ -39,8 +39,20 @@ const readText = (file: string): string | undefined => {
   }
 };
 
-/** Expands `@path` imports outside code, up to five hops; unreadable imports stay literal. */
-export function expandImports(text: string, baseDir: string, depth = 0, seen = new Set<string>()): string {
+const inside = (root: string, target: string): boolean => {
+  try {
+    const relative = path.relative(fs.realpathSync(root), fs.realpathSync(target));
+    return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Expands `@path` imports outside code, up to five hops; unreadable imports stay literal.
+ * With `root`, imports outside it (after resolving symlinks) stay literal too.
+ */
+export function expandImports(text: string, baseDir: string, root?: string, depth = 0, seen = new Set<string>()): string {
   if (depth >= 5) return text;
   const parts = text.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
   return parts
@@ -48,10 +60,10 @@ export function expandImports(text: string, baseDir: string, depth = 0, seen = n
       if (index % 2 === 1) return part;
       return part.replace(/(^|\s)@((?:~\/|\.{1,2}\/|\/)?[\w./-]+\.\w+)/g, (match, lead: string, ref: string) => {
         const target = ref.startsWith('~/') ? path.join(os.homedir(), ref.slice(2)) : path.resolve(baseDir, ref);
-        if (seen.has(target)) return match;
+        if (seen.has(target) || (root !== undefined && !inside(root, target))) return match;
         const body = readText(target);
         if (body === undefined) return match;
-        return lead + expandImports(body, path.dirname(target), depth + 1, new Set([...seen, target]));
+        return lead + expandImports(body, path.dirname(target), root, depth + 1, new Set([...seen, target]));
       });
     })
     .join('');
@@ -85,7 +97,7 @@ export const slugify = (name: string): string =>
 const positiveInt = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 
-export function parseEntry(raw: unknown, file: string, baseDir: string): AdvisorEntry | string {
+export function parseEntry(raw: unknown, file: string, baseDir: string, root?: string): AdvisorEntry | string {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return `${file}: advisor entry is not a mapping`;
   const entry = raw as Record<string, unknown>;
   if (typeof entry.name !== 'string' || entry.name.trim() === '') return `${file}: advisor entry without a name`;
@@ -102,7 +114,7 @@ export function parseEntry(raw: unknown, file: string, baseDir: string): Advisor
     enabled: entry.enabled !== false,
     model: typeof entry.model === 'string' ? entry.model : undefined,
     tools: entry.tools as string[] | undefined,
-    instructions: typeof entry.instructions === 'string' ? expandImports(entry.instructions, baseDir) : undefined,
+    instructions: typeof entry.instructions === 'string' ? expandImports(entry.instructions, baseDir, root) : undefined,
     reviewMode: (entry.reviewMode as ReviewMode | undefined) ?? 'turn',
     reviewInterval: positiveInt(entry.reviewInterval) ?? 1,
     includeReasoning: entry.includeReasoning !== false,
@@ -112,9 +124,16 @@ export function parseEntry(raw: unknown, file: string, baseDir: string): Advisor
 
 export function discoverWatchdog(cwd: string, configDir: string): Watchdog {
   const result: Watchdog = { attention: [], instructions: '', advisors: [], warnings: [] };
+  // Project files may come from an untrusted checkout, so their imports stay inside the directory
+  // that holds them (the parent of `.opencode/`). User-level files import freely.
+  const importRoot = (file: string): string | undefined => {
+    const dir = path.dirname(file);
+    if (path.resolve(dir) === path.resolve(configDir)) return undefined;
+    return path.basename(dir) === '.opencode' ? path.dirname(dir) : dir;
+  };
   for (const file of candidateFiles(cwd, configDir, ['WATCHDOG.md'])) {
     const text = readText(file);
-    if (text !== undefined && text.trim() !== '') result.attention.push(expandImports(text, path.dirname(file)));
+    if (text !== undefined && text.trim() !== '') result.attention.push(expandImports(text, path.dirname(file), importRoot(file)));
   }
   const bySlug = new Map<string, AdvisorEntry>();
   const shared: string[] = [];
@@ -134,11 +153,11 @@ export function discoverWatchdog(cwd: string, configDir: string): Watchdog {
       continue;
     }
     const record = doc as Record<string, unknown>;
-    if (typeof record.instructions === 'string') shared.push(expandImports(record.instructions, path.dirname(file)));
+    if (typeof record.instructions === 'string') shared.push(expandImports(record.instructions, path.dirname(file), importRoot(file)));
     const max = positiveInt(record.maxNotesPerUpdate);
     if (max !== undefined) result.maxNotesPerUpdate = max;
     for (const raw of Array.isArray(record.advisors) ? record.advisors : []) {
-      const entry = parseEntry(raw, file, path.dirname(file));
+      const entry = parseEntry(raw, file, path.dirname(file), importRoot(file));
       if (typeof entry === 'string') result.warnings.push(entry);
       else bySlug.set(entry.slug, entry);
     }
