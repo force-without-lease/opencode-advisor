@@ -56,7 +56,8 @@ Models are `provider/model#variant`; without a variant the advisor uses `medium`
   once. Lower notes show as a TUI toast and are sent to the agent just before
   your next message. OpenCode V2 keeps an idle session's pending messages
   pinned to the bottom of the transcript, so the plugin holds them in memory
-  instead; held notes are lost if the server restarts.
+  instead; held notes are lost if the server restarts. Plugin reloads keep
+  them, along with each advisor session and how far it has reviewed.
 - For `immuneTurns` steps after a steered concern or blocker, further concerns
   do not wake the agent. Blockers do.
 - After you interrupt the agent, notes wait instead of resuming it.

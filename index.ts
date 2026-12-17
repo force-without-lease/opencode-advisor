@@ -833,7 +833,8 @@ export default Plugin.define({
         const remaining = [...shared.instances];
         shared.activeGeneration = remaining.length > 0 ? Math.max(...remaining) : 0;
       }
-      if (shared.instances.size === 0) anchors.delete(directoryKey);
+      // Kept after the last copy goes: a reload disposes before the next setup, and dropping the
+      // anchor there starts a new advisor session re-primed with 40 messages on every reload.
     };
   },
 });
